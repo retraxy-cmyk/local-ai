@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Local AI</title>
+<style>
+:root{color-scheme:dark;--bg:#090b10;--panel:#11151e;--panel2:#171d28;--line:#252d3b;--text:#edf1f7;--muted:#8d98aa;--accent:#a8c7ff}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -20%,#24314a 0%,#0b0e15 48%,#080a0f 100%);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--text);min-height:100vh}
+.app{max-width:900px;margin:auto;height:100dvh;display:flex;flex-direction:column;padding:0 18px}
+header{height:70px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:11px;font-weight:650;letter-spacing:.2px}.mark{height:34px;width:34px;border:1px solid #465875;border-radius:11px;display:grid;place-items:center;background:linear-gradient(145deg,#263650,#141c2b);color:#c9dcff;font-size:17px}
+.status{font-size:12px;color:#9eb6a0;display:flex;align-items:center;gap:7px}.dot{width:7px;height:7px;border-radius:50%;background:#70c995;box-shadow:0 0 10px #70c995}
+#chat{flex:1;overflow:auto;padding:28px 4px 20px;scroll-behavior:smooth}
+.welcome{max-width:560px;margin:10vh auto 0;text-align:center}.welcome h1{font-size:clamp(28px,5vw,42px);letter-spacing:-1.5px;margin:0 0 9px}.welcome p{color:var(--muted);margin:0 auto 24px;max-width:440px}
+.suggestions{display:flex;flex-wrap:wrap;justify-content:center;gap:9px}.suggestions button{background:#141b27;border:1px solid var(--line);color:#cbd5e4;border-radius:20px;padding:9px 13px;cursor:pointer}.suggestions button:hover{border-color:#647b9e;background:#1b2636}
+.message{display:flex;gap:12px;max-width:760px;margin:0 auto 22px;align-items:flex-start}.avatar{width:31px;height:31px;flex:0 0 31px;border-radius:10px;display:grid;place-items:center;background:#202b3b;color:#c6d8f5;font-size:13px}.user .avatar{background:#29313e;color:#fff}.body{padding-top:3px;white-space:pre-wrap;overflow-wrap:anywhere}.name{font-size:12px;color:var(--muted);margin-bottom:4px}.user .body{color:#dbe4f1}
+footer{padding:12px 0 max(18px,env(safe-area-inset-bottom));border-top:1px solid var(--line)}.composer{display:flex;align-items:flex-end;gap:10px;background:#141923;border:1px solid #30394a;border-radius:17px;padding:9px 10px 9px 15px;box-shadow:0 12px 40px #0005}.composer:focus-within{border-color:#637caa}
+textarea{flex:1;resize:none;max-height:140px;min-height:28px;background:transparent;border:0;outline:0;color:var(--text);font:inherit;padding:3px 0}textarea::placeholder{color:#748094}
+.send{height:40px;min-width:42px;width:42px;flex:0 0 42px;touch-action:manipulation;border:0;border-radius:11px;background:#d8e5fa;color:#111923;font-size:18px;cursor:pointer}.send:disabled{opacity:.4;cursor:default}
+.bottom{display:flex;justify-content:space-between;color:#778294;font-size:11px;padding:8px 5px 0}.bottom button{border:0;background:none;color:#a8b7cd;cursor:pointer;font:inherit}
+@media(max-width:560px){.app{padding:0 12px}.welcome{margin-top:12vh}.message{gap:9px}}
+</style>
+</head>
+<body>
+<div class="app">
+<header><div class="brand"><div class="mark">✳</div><span>Local AI</span></div><div class="status" id="modelStatus"><span class="dot" id="statusDot"></span><span id="statusText">Starting AI…</span></div></header>
+<main id="chat" aria-live="polite">
+<section class="welcome" id="welcome"><h1>What can I help with?</h1><p>A lightweight AI assistant that runs on this device. The smaller model downloads once, then can be reused from browser storage.</p><div class="suggestions">
+<button data-prompt="Explain photosynthesis in simple terms.">Explain something</button>
+<button data-prompt="Give me ideas for a small HTML project.">Brainstorm ideas</button>
+<button data-prompt="Help me solve 18 × 24.">Do a calculation</button>
+</div></section>
+</main>
+<footer><div class="composer"><textarea id="prompt" rows="1" placeholder="Message Local AI…" aria-label="Message Local AI"></textarea><button class="send" id="send" aria-label="Send">↑</button></div><div class="bottom"><span id="footerStatus">First setup needs internet · about 181 MB · cached for later visits</span><span><button id="retry">Retry model</button> · <button id="clear">Clear chat</button></span></div></footer>
+</div>
+<script type="module">
+(async () => {
+  "use strict";
+
+  const chat = document.getElementById("chat");
+  const input = document.getElementById("prompt");
+  const send = document.getElementById("send");
+  const clear = document.getElementById("clear");
+  const retry = document.getElementById("retry");
+  const statusText = document.getElementById("statusText");
+  const footerStatus = document.getElementById("footerStatus");
+  const statusDot = document.getElementById("statusDot");
+
+  let welcome = document.getElementById("welcome");
+  let busy = false;
+  let generator = null;
+  let loadingPromise = null;
+  let pipeline = null;
+  let conversation = [];
+
+  const MODEL = "onnx-community/SmolLM2-135M-Instruct-ONNX";
+  const MAX_TURNS = 10;
+  const SYSTEM = `You are Local AI, a helpful, capable conversational assistant running privately in the user's browser. Understand the full conversation, not just keywords. Use prior messages when relevant, answer naturally and clearly, and ask a concise follow-up when the request is ambiguous. Be honest when uncertain. For coding requests, provide complete, practical code and explain where it goes. Do not claim to have performed actions you cannot perform. Keep answers appropriately detailed.`;
+
+  async function requestPersistentStorage() {
+    // Ask the browser not to evict the cached model during routine storage cleanup.
+    // Safari may decline this request; the Cache API can still retain the files.
+    try {
+      if (navigator.storage?.persist) {
+        const granted = await navigator.storage.persist();
+        console.info("Persistent browser storage:", granted ? "granted" : "not granted");
+      }
+    } catch (error) {
+      console.info("Persistent storage request unavailable:", error);
+    }
+  }
+
+  function setStatus(message, state = "loading") {
+    statusText.textContent = message;
+    footerStatus.textContent = message;
+    statusDot.style.background =
+      state === "ready" ? "#70c995" :
+      state === "error" ? "#e58b8b" : "#e5b96b";
+    statusDot.style.boxShadow =
+      state === "ready" ? "0 0 10px #70c995" :
+      state === "error" ? "0 0 10px #e58b8b" : "0 0 10px #e5b96b";
+  }
+
+  function addMessage(role, text) {
+    if (welcome && welcome.isConnected) welcome.remove();
+    const row = document.createElement("div");
+    row.className = "message " + role;
+    const avatar = document.createElement("div");
+    avatar.className = "avatar";
+    avatar.textContent = role === "user" ? "You" : "✳";
+    const body = document.createElement("div");
+    body.className = "body";
+    const label = document.createElement("div");
+    label.className = "name";
+    label.textContent = role === "user" ? "You" : "Local AI";
+    const message = document.createElement("div");
+    message.textContent = text;
+    body.append(label, message);
+    row.append(avatar, body);
+    chat.append(row);
+    chat.scrollTop = chat.scrollHeight;
+    return message;
+  }
+
+  async function loadLibrary() {
+    if (pipeline) return pipeline;
+
+    // Dynamic imports let the page display a useful error if a CDN is blocked,
+    // instead of silently failing before the chat UI can initialize.
+    const cdns = [
+      "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2",
+      "https://esm.sh/@huggingface/transformers@3.7.2"
+    ];
+    let lastError;
+    for (const url of cdns) {
+      try {
+        setStatus("Loading AI engine…");
+        const module = await import(url);
+        pipeline = module.pipeline;
+        module.env.allowLocalModels = false;
+        // Cache model/tokenizer files in the browser Cache API. Subsequent visits
+        // reuse these files instead of fetching the ~181 MB model again.
+        module.env.useBrowserCache = true;
+        module.env.useFS = false;
+        // A single WASM thread is the most compatible setting on iPad Safari.
+        if (module.env.backends?.onnx?.wasm) {
+          module.env.backends.onnx.wasm.numThreads = 1;
+          module.env.backends.onnx.wasm.proxy = false;
+        }
+        return pipeline;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw new Error(
+      "Could not load the AI engine from either CDN. Open this page while online in Safari, preferably from an HTTPS website (not the Files preview). " +
+      (lastError?.message || "")
+    );
+  }
+
+  async function loadModel() {
+    if (generator) return generator;
+    if (loadingPromise) return loadingPromise;
+
+    loadingPromise = (async () => {
+      try {
+        const createPipeline = await loadLibrary();
+        let lastError;
+
+        const progress = p => {
+          if (p?.status === "progress" && Number.isFinite(p.progress)) {
+            setStatus(`Saving model in browser storage… ${Math.round(p.progress)}%`);
+          } else if (p?.status === "done") {
+            setStatus("Model files saved · preparing on this device…");
+          } else if (p?.status === "initiate") {
+            setStatus("Checking saved model files…");
+          }
+        };
+
+        // Prefer WebGPU where available; use the more compatible WASM backend
+        // if WebGPU is missing or the device rejects the GPU model.
+        const attempts = [];
+        if (window.isSecureContext && navigator.gpu) {
+          attempts.push({ device: "webgpu", dtype: "q4", label: "WebGPU" });
+        }
+        attempts.push({ device: "wasm", dtype: "q4", label: "WASM" });
+
+        for (const attempt of attempts) {
+          try {
+            setStatus(`Loading model with ${attempt.label}…`);
+            generator = await createPipeline("text-generation", MODEL, {
+              device: attempt.device,
+              dtype: attempt.dtype,
+              progress_callback: progress
+            });
+            setStatus(`AI ready · ${attempt.label}`, "ready");
+            return generator;
+          } catch (error) {
+            lastError = error;
+            generator = null;
+            console.warn(`${attempt.label} model load failed:`, error);
+          }
+        }
+
+        throw lastError || new Error("No supported inference backend was available.");
+      } catch (error) {
+        generator = null;
+        setStatus("Model failed to load · tap Retry model", "error");
+        throw error;
+      } finally {
+        loadingPromise = null;
+      }
+    })();
+
+    return loadingPromise;
+  }
+
+  async function answer() {
+    const pipe = await loadModel();
+    const messages = [
+      { role: "system", content: SYSTEM },
+      ...conversation.slice(-MAX_TURNS * 2)
+    ];
+    const output = await pipe(messages, {
+      max_new_tokens: 256,
+      temperature: 0.7,
+      top_p: 0.9,
+      repetition_penalty: 1.08,
+      do_sample: true
+    });
+
+    const generated = output?.[0]?.generated_text;
+    let reply = "";
+    if (Array.isArray(generated)) {
+      const lastAssistant = [...generated].reverse().find(item => item.role === "assistant");
+      reply = lastAssistant?.content || "";
+    } else if (typeof generated === "string") {
+      reply = generated;
+      // Some pipeline builds return the full prompt followed by the answer.
+      const marker = "assistant";
+      const idx = reply.lastIndexOf(marker);
+      if (idx >= 0) reply = reply.slice(idx + marker.length).trim();
+    }
+    return String(reply).trim() || "I couldn't produce a response. Please try rephrasing that.";
+  }
+
+  async function submitMessage() {
+    if (busy) return;
+    const value = input.value.trim();
+    if (!value) { input.focus(); return; }
+
+    addMessage("user", value);
+    conversation.push({ role: "user", content: value });
+    input.value = "";
+    input.style.height = "auto";
+    busy = true;
+    send.disabled = true;
+
+    const thinking = addMessage("assistant", "Thinking… The first model download can take a few minutes (about 181 MB).");
+    try {
+      const reply = await answer();
+      thinking.textContent = reply;
+      conversation.push({ role: "assistant", content: reply });
+      setStatus("AI ready · running on this device", "ready");
+    } catch (error) {
+      const detail = [error?.name, error?.message || String(error), navigator.onLine ? "Browser reports online" : "Browser reports offline", `Secure context: ${window.isSecureContext}`, `WebGPU: ${!!navigator.gpu}`, `Storage API: ${!!navigator.storage}`].filter(Boolean).join("\n");
+      thinking.textContent =
+        "The AI model could not start.\n\n" + detail +
+        "\n\nCheck that you are online, open this page from its HTTPS hosting address in a full browser tab, then tap “Retry model”. The first download is approximately 181 MB. Keep the page open while it downloads. Once cached, later visits should reuse the saved model; browser storage policies can still clear cached data.";
+      setStatus("Model failed to load · tap Retry model", "error");
+      console.error("Local AI model error:", error);
+    } finally {
+      busy = false;
+      send.disabled = false;
+      input.focus();
+      chat.scrollTop = chat.scrollHeight;
+    }
+  }
+
+  async function retryModel() {
+    if (busy) return;
+    generator = null;
+    loadingPromise = null;
+    pipeline = null;
+    retry.disabled = true;
+    try {
+      await loadModel();
+      addMessage("assistant", "The AI model loaded successfully. You can chat with me now.");
+    } catch (error) {
+      addMessage("assistant", "Retry failed: " + [error?.name, error?.message || String(error), navigator.onLine ? "Online" : "Offline", `Secure context: ${window.isSecureContext}`, `WebGPU: ${!!navigator.gpu}`].filter(Boolean).join(" · "));
+    } finally {
+      retry.disabled = false;
+    }
+  }
+
+  send.type = "button";
+  send.addEventListener("click", submitMessage);
+  retry.addEventListener("click", retryModel);
+
+  input.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      submitMessage();
+    }
+  });
+  input.addEventListener("input", () => {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 140) + "px";
+  });
+
+  function bindSuggestions(root) {
+    root.querySelectorAll("[data-prompt]").forEach(button => {
+      button.addEventListener("click", () => {
+        input.value = button.dataset.prompt || "";
+        submitMessage();
+      });
+    });
+  }
+  bindSuggestions(chat);
+
+  clear.addEventListener("click", () => {
+    conversation = [];
+    chat.replaceChildren();
+    const section = document.createElement("section");
+    section.className = "welcome";
+    section.innerHTML =
+      '<h1>What can I help with?</h1><p>Your local AI assistant is ready for a new conversation.</p><div class="suggestions"><button data-prompt="Explain something in simple terms.">Explain something</button><button data-prompt="Give me ideas for a small HTML project.">Brainstorm ideas</button><button data-prompt="Help me solve 18 × 24.">Do a calculation</button></div>';
+    chat.append(section);
+    welcome = section;
+    bindSuggestions(section);
+    input.focus();
+  });
+
+  // Request storage persistence before caching the model. Browser support varies.
+  requestPersistentStorage();
+
+  // Initialize the library and begin model setup; cached files are reused on later visits.
+  loadModel().catch(error => {
+    console.error("Local AI startup failed:", error);
+    setStatus("Model failed to load · tap Retry model", "error");
+  });
+})();
+</script>
+</body>
+</html>
